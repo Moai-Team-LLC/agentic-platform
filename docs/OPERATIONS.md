@@ -100,9 +100,14 @@ Your data lives in Docker **named volumes**:
 | A service shows `unhealthy` | build / dependency issue | `agentic logs <service>` |
 | Claude Code has no `agenticmind` tools | MCP token expired or Mind down | `agentic token`, replace the Bearer in `~/.claude.json`, restart Claude Code (see [CLAUDE-INTEGRATION.md](CLAUDE-INTEGRATION.md)) |
 | `agentic: command not found` | not on PATH | `./cli/agentic install` |
+| `kl_search` / `kl_ingest` fail with "Failed to embed"; `embeddings` unhealthy or restarting | the bge-m3 runner cannot load (memory) | `agentic logs embeddings \| grep embed-watchdog`; the watchdog restarts the container on its own. If restarts keep coming, check host memory (see [the postmortem](postmortems/2026-11-30-embeddings-oom.md)) |
 
 ## Memory footprint
 
-Embeddings run in a dedicated Ollama service (bge-m3, 1024-dim) that loads the model on
-demand and unloads it when idle, so `mind-server` stays ~140 MB instead of ~3.7 GB. The
-whole 16-container stack sits around ~2.5 GB.
+Embeddings run in a dedicated Ollama service (bge-m3, 1024-dim) that keeps the model loaded
+(~1.6 GB resident), so `mind-server` stays ~140 MB instead of ~3.7 GB. The model is not
+unloaded on idle: ollama 0.5.7 leaks ~56 MB per reload, which once grew the server until the
+runner no longer fit its 2 GiB limit ([postmortem](postmortems/2026-11-30-embeddings-oom.md)).
+Its healthcheck makes a real embedding, and a watchdog restarts the container when
+embeddings keep failing. Measured 2026-11-30 on a 4 GB host running 13 containers (fleet
+off): ~2.2 GB of container memory with the model resident.
