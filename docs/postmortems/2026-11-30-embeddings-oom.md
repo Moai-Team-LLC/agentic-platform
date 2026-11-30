@@ -72,8 +72,17 @@ MLX, none for this case, so upgrading was not taken as the fix.
   start period, so a failure that the restart cannot fix would never show as
   `unhealthy`. The first version of this change did restart the container, and
   the CI drill caught exactly that (status stuck at `starting`, 4 restarts).
-  Only if a new server does not come up does the container exit and Docker's
-  restart policy take over. Every step is logged as `embed-watchdog: …`.
+  The watchdog (PID 1) therefore never exits on its own.
+- OOM preference: the container runs with `oom_score_adj: -1000` and the
+  watchdog starts the server at +1000, which the runner inherits. The second
+  CI drill showed why: when the limit dropped under the resident 1.4 GB
+  runner, Docker recorded two OOM kills and the container's own exit in the
+  same second. Only the death of PID 1 ends a container, and the watchdog has
+  no path that exits that fast, so the kernel most likely went on to kill it
+  while the runner's memory was still being freed. The restart reset the
+  status to `starting` again. Now the server or the runner is always the
+  victim and the watchdog never is. Every step is logged as
+  `embed-watchdog: …`.
 - Log rotation: `json-file`, 10 MB × 3.
 - `mem_limit` stays 2 GiB. The host has 3.9 GB and no swap; a larger limit
   would move the kill from this container to the host (one host-level kill on

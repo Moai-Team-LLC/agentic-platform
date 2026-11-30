@@ -34,6 +34,14 @@ print_events() {
     echo "  +$((t - t_red))s ${action}"
   done < "$EVENTS"
 }
+# Which processes the kernel chose as OOM victims (the runner and the server
+# are expected; the watchdog never).
+print_victims() {
+  local k
+  k=$(sudo -n dmesg 2>/dev/null || dmesg 2>/dev/null)
+  echo "-- kernel OOM victims (whole host, last 12)"
+  grep -E 'Killed process [0-9]+ \(' <<<"$k" | sed -E 's/.*Killed process ([0-9]+) \(([^)]*)\).*/  \2 (pid \1)/' | tail -12
+}
 fail() {
   echo "DRILL FAILED: $*"
   if [ -n "${cid:-}" ]; then
@@ -42,6 +50,7 @@ fail() {
     echo "${h:0:3000}"
     docker logs -t "$cid" 2>&1 | grep 'embed-watchdog:'
     print_events
+    print_victims
   fi
   exit 1
 }
@@ -89,6 +98,9 @@ echo "healthcheck: $test_cmd"; echo "logging: $log_cfg"; echo "$keep"
 grep -q 'probe.sh' <<<"$test_cmd" || fail "healthcheck does not run probe.sh"
 grep -q '"max-size":"10m"' <<<"$log_cfg" || fail "log rotation missing"
 [ "$keep" = "OLLAMA_KEEP_ALIVE=-1" ] || fail "model is not pinned"
+adj=$(docker inspect -f '{{.HostConfig.OomScoreAdj}}' "$cid")
+echo "container oom_score_adj: $adj"
+[ "$adj" = "-1000" ] || fail "the watchdog can be chosen as an OOM victim (container oom_score_adj $adj)"
 
 echo "== GREEN: real embedding"
 wait_for 1200 "healthy (image + model pull + load)" is_healthy
@@ -96,10 +108,24 @@ out=$(probe); rc=$?
 [ "$rc" -eq 0 ] || fail "probe rc=$rc on a healthy service: $out"
 echo "probe rc=0"
 docker top "$cid" -o pid,rss,comm | awk 'NR>1 {printf "  %s %d MB\n", $3, $2/1024}'
+# OOM preference per process: the watchdog must be exempt, the server and its
+# runner first in line.
+init_pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+procs=$(docker top "$cid" -o pid,args | awk 'NR>1')
+serve_pid=$(awk '$2 ~ /ollama$/ && $3 == "serve" {print $1; exit}' <<<"$procs")
+runner_pid=$(awk '$2 ~ /ollama_llama_server$/ {print $1; exit}' <<<"$procs")
+for role in "watchdog:$init_pid:-1000" "server:$serve_pid:1000" "runner:$runner_pid:1000"; do
+  IFS=: read -r name pid want <<<"$role"
+  [ -n "$pid" ] || fail "no $name process found in: $procs"
+  a=$(cat "/proc/$pid/oom_score_adj")
+  echo "  $name (pid $pid) oom_score_adj=$a"
+  [ "$a" = "$want" ] || fail "$name has oom_score_adj $a, expected $want"
+done
 
 echo "== RED: memory below the runner's need, as on 2026-11-30"
 t_red=$(date +%s)
-docker events --filter "container=$cid" --format '{{.Time}} {{.Action}}' > "$EVENTS" &
+docker events --filter "container=$cid" \
+  --format '{{.Time}} {{.Action}}{{with index .Actor.Attributes "exitCode"}} exit={{.}}{{end}}' > "$EVENTS" &
 events_pid=$!
 docker update --memory 600m --memory-swap 600m "$cid" >/dev/null || fail "docker update"
 sleep 3
@@ -121,4 +147,5 @@ wait_for 900 "healthy after recovery" is_healthy
 out=$(probe); rc=$?
 [ "$rc" -eq 0 ] || fail "probe rc=$rc after recovery: $out"
 print_events
+print_victims
 echo "DRILL PASSED: green -> red (unhealthy, server restarted, still unhealthy) -> green"

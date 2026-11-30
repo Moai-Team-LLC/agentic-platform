@@ -14,11 +14,14 @@
 #     restarts `ollama serve` inside the container, which drops whatever the
 #     old server had accumulated. Unanswered probes get a larger allowance
 #     because a single large ingest batch can keep the runner busy for minutes.
-#   - It restarts the process, not the container, on purpose: a container
-#     restart resets Docker's health status to "starting" with a fresh start
-#     period, so a failure that restarts cannot fix would never show as
-#     "unhealthy". Only if a new server does not come up does the script exit
-#     and leave the rest to Docker's restart policy.
+#   - This script (PID 1) never exits on its own. A container restart resets
+#     Docker's health status to "starting" with a fresh start period, so a
+#     failure that a restart cannot fix would never show as "unhealthy".
+#   - For the same reason the kernel must never pick this script as an OOM
+#     victim: compose sets the container's oom_score_adj to -1000, and the
+#     server is started with +1000, which its runner inherits. Under memory
+#     pressure the server or the runner dies, the watchdog sees it and the
+#     health status counts it.
 #   - Every failure and every restart is logged with the prefix "embed-watchdog:".
 set -u
 
@@ -31,32 +34,48 @@ serve=""
 
 log() { echo "embed-watchdog: $*"; }
 
+# TERM first; a hung server may never act on it, so KILL after 20 s.
+stop_serve() {
+  [ -n "${serve}" ] || return 0
+  kill -TERM "${serve}" 2>/dev/null
+  (sleep 20 && kill -KILL "${serve}" 2>/dev/null && echo "embed-watchdog: serve ignored TERM for 20s, killed") &
+  local killer=$!
+  wait "${serve}" 2>/dev/null
+  kill "${killer}" 2>/dev/null
+  serve=""
+}
+
 start_serve() {
-  ollama serve &
+  # shellcheck disable=SC2016  # runs in the child shell, which then becomes the server
+  bash -c 'echo 1000 > /proc/self/oom_score_adj || echo "embed-watchdog: cannot raise the server oom_score_adj"; exec ollama serve' &
   serve=$!
   local t0=${SECONDS}
   until ollama list >/dev/null 2>&1; do
-    if ! kill -0 "${serve}" 2>/dev/null || [ $((SECONDS - t0)) -ge 120 ]; then
-      log "ollama serve did not come up within 120s"
+    if ! kill -0 "${serve}" 2>/dev/null; then
+      log "ollama serve exited during start"
+      stop_serve
+      return 1
+    fi
+    if [ $((SECONDS - t0)) -ge 120 ]; then
+      log "ollama serve did not answer within 120s"
+      stop_serve
       return 1
     fi
     sleep 1
   done
 }
 
-# TERM first; a hung server may never act on it, so KILL after 20 s.
-stop_serve() {
-  kill -TERM "${serve}" 2>/dev/null
-  (sleep 20 && kill -KILL "${serve}" 2>/dev/null && echo "embed-watchdog: serve ignored TERM for 20s, killed") &
-  local killer=$!
-  wait "${serve}"
-  kill "${killer}" 2>/dev/null
+# The model lives on the volume; pull it only when it is missing (first start,
+# or an earlier pull that failed).
+ensure_model() {
+  ollama show "${model}" >/dev/null 2>&1 && return 0
+  log "pulling ${model}"
+  ollama pull "${model}" >/dev/null || log "pull of ${model} failed; the probe decides whether it is usable"
 }
 
 trap 'stop_serve; exit 0' TERM INT
 
-start_serve || { stop_serve; exit 1; }
-ollama pull "${model}" || log "pull of ${model} failed; the probe decides whether it is usable"
+start_serve && ensure_model
 
 failed=0
 silent=0
@@ -92,11 +111,7 @@ while true; do
     restarts=$((restarts + 1))
     log "embeddings unusable; restarting ollama serve (restart ${restarts} in this container)"
     stop_serve
-    if ! start_serve; then
-      stop_serve
-      log "giving up; exiting so Docker restarts the container"
-      exit 1
-    fi
+    start_serve && ensure_model
     failed=0
     silent=0
   fi

@@ -84,7 +84,9 @@ services:
   #    The healthcheck makes a real embedding, so it goes red when embeddings fail;
   #    when they keep failing, entrypoint.sh restarts `ollama serve` inside the
   #    container (not the container: that would reset the health status to
-  #    "starting" and hide the failure).
+  #    "starting" and hide the failure). oom_score_adj -1000 keeps the kernel
+  #    from killing that watchdog; it starts the server at +1000, so under memory
+  #    pressure the server or its runner is the victim.
   #    EMBEDDINGS_*_INTERVAL exist so CI can run the red/green drill quickly
   #    (tests/embeddings-drill.sh).
   embeddings:
@@ -107,6 +109,7 @@ services:
       start_period: 15m
       start_interval: 5s
     mem_limit: 2g
+    oom_score_adj: -1000
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
