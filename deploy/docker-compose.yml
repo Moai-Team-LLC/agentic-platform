@@ -119,16 +119,39 @@ services:
       DATABASE_URL: postgresql://postgres:mysecretpassword@mind-db:5432/postgres
     restart: "no"
 
+  # One-shot: provision the runtime login agenticmind_rt (no superuser, no
+  # BYPASSRLS, member of agenticmind_app, empty default tenant) and keep its
+  # password equal to MIND_RT_PASSWORD. Idempotent; see mind-db-roles.sql.
+  mind-db-roles:
+    image: timescale/timescaledb-ha:pg17
+    depends_on:
+      mind-migrate: { condition: service_completed_successfully }
+    entrypoint: ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                 "postgresql://postgres:mysecretpassword@mind-db:5432/postgres",
+                 "-f", "/mind-db-roles.sql"]
+    environment:
+      MIND_RT_PASSWORD: ${MIND_RT_PASSWORD:?MIND_RT_PASSWORD is required}
+    volumes:
+      - ./mind-db-roles.sql:/mind-db-roles.sql:ro
+    restart: "no"
+
   mind-server:
     restart: unless-stopped
     mem_limit: 1500m
     depends_on:
       mind-migrate: { condition: service_completed_successfully }
+      mind-db-roles: { condition: service_completed_successfully }
       gateway: { condition: service_started }
       embeddings: { condition: service_healthy }
     build: { context: ../vendor/AgenticMind, dockerfile: Dockerfile.server }
     environment:
-      DATABASE_URL: postgresql://postgres:mysecretpassword@mind-db:5432/postgres
+      # Runtime login is NOT the superuser: a superuser bypasses row-level security,
+      # so tenant isolation would exist only on paper. agenticmind_rt is NOSUPERUSER
+      # NOBYPASSRLS and a member of agenticmind_app; mind-migrate keeps postgres.
+      # The boot guard (AGENTICMIND_REQUIRE_RLS) refuses to start otherwise (exit 78).
+      DATABASE_URL: postgresql://agenticmind_rt:${MIND_RT_PASSWORD:?MIND_RT_PASSWORD is required}@mind-db:5432/postgres
+      DATABASE_APP_ROLE: agenticmind_app
+      AGENTICMIND_REQUIRE_RLS: "1"
       DATABASE_SSL: "false"
       AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET}
       CHAT_BASE_URL: http://gateway:8787/v1
@@ -163,10 +186,16 @@ services:
     mem_limit: 700m
     depends_on:
       mind-migrate: { condition: service_completed_successfully }
+      mind-db-roles: { condition: service_completed_successfully }
       embeddings: { condition: service_healthy }
     build: { context: ../vendor/AgenticMind, dockerfile: Dockerfile.worker }
     environment:
-      DATABASE_URL: postgresql://postgres:mysecretpassword@mind-db:5432/postgres
+      # Same non-superuser runtime login as mind-server (see there).
+      DATABASE_URL: postgresql://agenticmind_rt:${MIND_RT_PASSWORD:?MIND_RT_PASSWORD is required}@mind-db:5432/postgres
+      DATABASE_APP_ROLE: agenticmind_app
+      AGENTICMIND_REQUIRE_RLS: "1"
+      # Sweeps run only for these tenants; a tenant absent here is never swept.
+      WORKER_TENANTS: 00000000-0000-0000-0000-000000000000
       DATABASE_SSL: "false"
       AUTH_SECRET: ${AUTH_SECRET}
       CHAT_BASE_URL: http://gateway:8787/v1
