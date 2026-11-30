@@ -84,6 +84,11 @@ serve_restarted() {
   logs=$(docker logs "$cid" 2>&1)
   grep -q 'embed-watchdog: embeddings unusable; restarting ollama serve' <<<"$logs"
 }
+oom_out=""
+probe_shows_oom() {
+  oom_out=$(probe)
+  grep -q 'llama runner process has terminated: signal: killed' <<<"$oom_out"
+}
 
 echo "== start embeddings alone"
 dc up -d --no-deps embeddings || fail "compose up"
@@ -129,12 +134,16 @@ docker events --filter "container=$cid" \
 events_pid=$!
 docker update --memory 600m --memory-swap 600m "$cid" >/dev/null || fail "docker update"
 sleep 3
+# The resident runner dies at once; the server may die with it (both carry
+# oom_score_adj 1000), so the first answer is either a 500 or a refused connection.
 out=$(probe); rc=$?
 echo "probe rc=$rc: $out"
-[ "$rc" -eq 1 ] || fail "probe should fail with rc=1 while the runner cannot load (got $rc)"
-grep -q 'signal: killed' <<<"$out" || fail "expected the OOM signature 'signal: killed'"
+[ "$rc" -eq 1 ] || fail "probe should fail with rc=1 right after the limit drops (got $rc)"
 wait_for 300 "healthcheck unhealthy" is_unhealthy
 wait_for 600 "watchdog restarts ollama serve" serve_restarted
+# The restarted server cannot load the runner either: the incident's own error.
+wait_for 180 "the incident's error from the restarted server ('signal: killed')" probe_shows_oom
+echo "probe: $oom_out"
 sleep 20
 [ "$(health)" = unhealthy ] || fail "status must stay unhealthy after the server restart (got $(health))"
 [ "$(restarts)" -eq 0 ] || fail "the container itself restarted ($(restarts)); its health status was reset"
