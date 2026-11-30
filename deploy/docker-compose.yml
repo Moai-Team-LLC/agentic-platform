@@ -82,8 +82,9 @@ services:
   #    leaks ~56 MB per model load, and on-demand reloads once grew the server
   #    until the runner no longer fit 2g (docs/postmortems/2026-11-30-embeddings-oom.md).
   #    The healthcheck makes a real embedding, so it goes red when embeddings fail;
-  #    entrypoint.sh restarts the container when they keep failing. The health
-  #    interval is shorter than the watchdog's so "unhealthy" shows before a restart.
+  #    when they keep failing, entrypoint.sh restarts `ollama serve` inside the
+  #    container (not the container: that would reset the health status to
+  #    "starting" and hide the failure).
   #    EMBEDDINGS_*_INTERVAL exist so CI can run the red/green drill quickly
   #    (tests/embeddings-drill.sh).
   embeddings:

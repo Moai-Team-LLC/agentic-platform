@@ -6,8 +6,10 @@
 # runner is OOM-killed and cannot be reloaded. Passes only if
 #   1. the service turns healthy with a real embedding,
 #   2. the healthcheck turns RED (unhealthy) while embeddings fail,
-#   3. the watchdog stops the container and Docker restarts it,
-#   4. the service turns healthy again once memory is back.
+#   3. the watchdog restarts `ollama serve` inside the container,
+#   4. the status STAYS unhealthy after that restart (a container restart
+#      would have reset it to "starting" and hidden the failure),
+#   5. the service turns healthy again once memory is back.
 #
 # Needs Docker with compose v2 and ~4 GB free RAM; pulls the image and ~1.2 GB
 # model. Uses its own compose project ("embeddings-drill"), never a running stack.
@@ -19,19 +21,35 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${1:-/dev/null}"
 P=embeddings-drill
+EVENTS="$(mktemp)"
+events_pid=""
+t_red=""
 dc() { docker compose -f "$ROOT/deploy/docker-compose.yml" --env-file "$ENV_FILE" -p "$P" "$@"; }
 
+# Docker's own record of what happened, relative to the start of the red phase.
+print_events() {
+  [ -n "$t_red" ] || return 0
+  echo "-- docker events (seconds after the red phase began)"
+  while read -r t action; do
+    echo "  +$((t - t_red))s ${action}"
+  done < "$EVENTS"
+}
 fail() {
   echo "DRILL FAILED: $*"
   if [ -n "${cid:-}" ]; then
     local h
     h=$(docker inspect -f '{{json .State.Health}}' "$cid")
     echo "${h:0:3000}"
-    docker logs --tail 60 "$cid" 2>&1 | grep -v '\[GIN\]'
+    docker logs -t "$cid" 2>&1 | grep 'embed-watchdog:'
+    print_events
   fi
   exit 1
 }
-cleanup() { dc down -v --remove-orphans >/dev/null 2>&1; }
+cleanup() {
+  [ -n "$events_pid" ] && kill "$events_pid" 2>/dev/null
+  rm -f "$EVENTS"
+  dc down -v --remove-orphans >/dev/null 2>&1
+}
 trap cleanup EXIT
 
 health()   { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid"; }
@@ -52,10 +70,10 @@ is_healthy()   { [ "$(health)" = healthy ]; }
 is_unhealthy() { [ "$(health)" = unhealthy ]; }
 # Logs go to a variable first: `docker logs | grep -q` under pipefail can report
 # the writer's SIGPIPE instead of the match.
-watchdog_restarted() {
+serve_restarted() {
   local logs
   logs=$(docker logs "$cid" 2>&1)
-  [ "$(restarts)" -ge 1 ] && grep -q 'embed-watchdog: embeddings unusable' <<<"$logs"
+  grep -q 'embed-watchdog: embeddings unusable; restarting ollama serve' <<<"$logs"
 }
 
 echo "== start embeddings alone"
@@ -80,6 +98,9 @@ echo "probe rc=0"
 docker top "$cid" -o pid,rss,comm | awk 'NR>1 {printf "  %s %d MB\n", $3, $2/1024}'
 
 echo "== RED: memory below the runner's need, as on 2026-11-30"
+t_red=$(date +%s)
+docker events --filter "container=$cid" --format '{{.Time}} {{.Action}}' > "$EVENTS" &
+events_pid=$!
 docker update --memory 600m --memory-swap 600m "$cid" >/dev/null || fail "docker update"
 sleep 3
 out=$(probe); rc=$?
@@ -87,12 +108,17 @@ echo "probe rc=$rc: $out"
 [ "$rc" -eq 1 ] || fail "probe should fail with rc=1 while the runner cannot load (got $rc)"
 grep -q 'signal: killed' <<<"$out" || fail "expected the OOM signature 'signal: killed'"
 wait_for 300 "healthcheck unhealthy" is_unhealthy
-wait_for 600 "watchdog stop + Docker restart" watchdog_restarted
-docker logs "$cid" 2>&1 | grep -m 8 'embed-watchdog:'
+wait_for 600 "watchdog restarts ollama serve" serve_restarted
+sleep 20
+[ "$(health)" = unhealthy ] || fail "status must stay unhealthy after the server restart (got $(health))"
+[ "$(restarts)" -eq 0 ] || fail "the container itself restarted ($(restarts)); its health status was reset"
+echo "ok: still unhealthy 20s after the server restart; container restarts: 0"
+docker logs -t "$cid" 2>&1 | grep -m 8 'embed-watchdog:'
 
 echo "== GREEN again: memory restored"
 docker update --memory 2g --memory-swap 2g "$cid" >/dev/null || fail "docker update (restore)"
 wait_for 900 "healthy after recovery" is_healthy
 out=$(probe); rc=$?
 [ "$rc" -eq 0 ] || fail "probe rc=$rc after recovery: $out"
-echo "DRILL PASSED: green -> red (unhealthy, restarts=$(restarts)) -> green"
+print_events
+echo "DRILL PASSED: green -> red (unhealthy, server restarted, still unhealthy) -> green"

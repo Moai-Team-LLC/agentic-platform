@@ -64,10 +64,16 @@ MLX, none for this case, so upgrading was not taken as the fix.
   vector, 1 = answered without a vector, 2 = no answer within 300 s. It is the
   healthcheck (every 30 s, red after 3 failures).
 - `deploy/embeddings/entrypoint.sh`: a watchdog runs the same probe every 60 s
-  and stops `ollama serve` after 3 failed answers in a row, or 4 probes with no
-  answer at all (a large ingest batch can keep the runner busy for minutes).
-  Docker's restart policy brings the container back with a fresh server.
-  Every step is logged as `embed-watchdog: …`.
+  and restarts `ollama serve` inside the container after 3 failed answers in a
+  row, or 4 probes with no answer at all (a large ingest batch can keep the
+  runner busy for minutes). A fresh server drops whatever the old one had
+  accumulated. It restarts the process, not the container, on purpose: a
+  container restart resets Docker's health status to `starting` with a fresh
+  start period, so a failure that the restart cannot fix would never show as
+  `unhealthy`. The first version of this change did restart the container, and
+  the CI drill caught exactly that (status stuck at `starting`, 4 restarts).
+  Only if a new server does not come up does the container exit and Docker's
+  restart policy take over. Every step is logged as `embed-watchdog: …`.
 - Log rotation: `json-file`, 10 MB × 3.
 - `mem_limit` stays 2 GiB. The host has 3.9 GB and no swap; a larger limit
   would move the kill from this container to the host (one host-level kill on
@@ -76,11 +82,14 @@ MLX, none for this case, so upgrading was not taken as the fix.
 ## What catches it now
 
 - The healthcheck turns `unhealthy` within ~2 minutes of embeddings failing,
-  and the watchdog restarts the container within ~3–4 minutes.
+  and the watchdog restarts `ollama serve` within ~3–4 minutes. If that does
+  not help, the status stays `unhealthy`; it is not reset by the restart.
 - `tests/embeddings-drill.sh`, run by the `embeddings drill` workflow on every
   change to these files, recreates this incident on the real image and model
   (memory lowered below the runner's need) and passes only if the healthcheck
-  goes red, the watchdog restarts the container, and the service recovers.
+  goes red, the watchdog restarts the server, the status stays `unhealthy`
+  with the container itself not restarted, and the service recovers once
+  memory is back.
 - The probe, watchdog, hung-server escalation (TERM, then KILL after 20 s) and
   the exact production error (`llama runner process has terminated: signal:
   killed`) were each shown red in a throwaway container before this change.
