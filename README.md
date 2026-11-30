@@ -104,8 +104,8 @@ agentic-platform/
 ## Requirements
 
 [Bun](https://bun.sh) ≥ 1.3 · Docker · an OpenRouter key. Embeddings run in a dedicated
-Ollama service (bge-m3, 1024-dim) that loads the model on demand and unloads it when idle,
-so `mind-server` stays ~140 MB. All host ports bind to `127.0.0.1` (localhost only).
+Ollama service (bge-m3, 1024-dim) that keeps the model loaded (~1.6 GB) and restarts itself
+when real embeddings fail, so `mind-server` stays ~140 MB. All host ports bind to `127.0.0.1` (localhost only).
 
 > **Note.** This is the integration product — it deliberately couples the pieces. The individual
 > repos remain standalone and vendor-neutral (Principle 2); adopt one, or run the whole platform here.

@@ -1,0 +1,50 @@
+name: embeddings drill
+
+# Proves on the real image and model that the embeddings healthcheck can turn
+# red and that the watchdog restarts the container (tests/embeddings-drill.sh).
+# A healthcheck that cannot turn red hid a six-week outage
+# (docs/postmortems/2026-11-30-embeddings-oom.md); this keeps it able to.
+on:
+  pull_request:
+    paths:
+      - deploy/docker-compose.yml
+      - deploy/embeddings/**
+      - tests/embeddings-drill.sh
+      - .github/workflows/embeddings-drill.yml
+  push:
+    branches: [main]
+    paths:
+      - deploy/docker-compose.yml
+      - deploy/embeddings/**
+      - tests/embeddings-drill.sh
+      - .github/workflows/embeddings-drill.yml
+  workflow_dispatch:
+
+concurrency:
+  group: embeddings-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drill:
+    name: embeddings (red/green drill)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck the embeddings scripts
+        run: shellcheck -S warning deploy/embeddings/*.sh tests/embeddings-drill.sh
+
+      - name: Give every required compose variable a throwaway value
+        # compose interpolates the whole file even when starting one service
+        run: |
+          grep -oE '\$\{[A-Z0-9_]+:\?' deploy/docker-compose.yml \
+            | sed -E 's/^\$\{//; s/:\?$//' | sort -u > required.txt
+          while read -r v; do printf '%s=ci-%s\n' "$v" "$(openssl rand -hex 8)"; done < required.txt > ci.env
+          echo "required variables: $(wc -l < ci.env) ($(tr '\n' ' ' < required.txt))"
+
+      - name: Drill (green -> red -> watchdog restart -> green)
+        env:
+          EMBEDDINGS_HEALTH_INTERVAL: 5s
+          EMBEDDINGS_WATCHDOG_INTERVAL: "45"
+        run: bash tests/embeddings-drill.sh ci.env
