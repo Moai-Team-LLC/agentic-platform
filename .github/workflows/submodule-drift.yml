@@ -34,8 +34,10 @@ jobs:
       - name: The pinned tree must still compose
         run: |
           sed "s#\${HOME}#$HOME#g" integration/platform.env.example > .env
-          printf 'AUTH_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
-          printf 'AGW_VAULT_KEY=%s\n' "$(openssl rand -hex 32)" >> .env
+          # every ${VAR:?} in the compose file has no default: generate each, as `agentic up` does
+          req=$(grep -oE '\$\{[A-Z0-9_]+:\?' deploy/docker-compose.yml | sed -E 's/^\$\{//; s/:\?$//' | sort -u)
+          if [ -z "$req" ]; then echo "::error::no required variables found, extraction broke"; exit 1; fi
+          for v in $req; do printf '%s=%s\n' "$v" "$(openssl rand -hex 32)" >> .env; done
           docker compose -f deploy/docker-compose.yml --env-file .env config --quiet
           echo "pinned submodules wire up cleanly"
 
@@ -49,6 +51,16 @@ jobs:
             esac
           done
           echo "all pins resolved"
+
+      # deploy/docker-compose.yml runs the engine as a non-superuser login under its
+      # boot guard, and `agentic token` calls the engine's mint script: a pin that
+      # lacks them composes cleanly and then fails at runtime.
+      - name: The pinned engine has what compose and the CLI rely on
+        run: |
+          for f in apps/server/scripts/mint-token.ts packages/shared/src/database/role-guard.ts; do
+            if [ -f "vendor/AgenticMind/$f" ]; then echo "present: $f"
+            else echo "::error::pinned AgenticMind lacks $f"; exit 1; fi
+          done
 
       - name: How far behind upstream (report only)
         run: |
