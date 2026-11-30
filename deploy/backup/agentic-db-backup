@@ -1,0 +1,73 @@
+#!/bin/bash
+# Daily logical backup of the platform's two Postgres databases:
+#   mind-db (AgenticMind beliefs + materials) and apl-db (APL traces).
+#
+# Each run writes one directory <DEST>/<UTC stamp>/ holding a pg_dump -Fc per
+# database, its roles (pg_dumpall --globals-only, no passwords) and SHA256SUMS. The directory is assembled under .incoming-* and
+# renamed into place only after every dump has been listed back by pg_restore,
+# so anything that pulls <stamp>/ directories never sees a half-written set.
+#
+# Run by agentic-db-backup.timer. Exit code is non-zero on any failure and the
+# journal carries one "backup ok" or "backup FAILED" line per run.
+set -euo pipefail
+umask 077
+
+DEST=${BACKUP_DIR:-/var/backups/agentic}
+KEEP_DAYS=${KEEP_DAYS:-14}
+PROJECT=${COMPOSE_PROJECT:-agentic-platform}
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+TMP="$DEST/.incoming-$STAMP"
+START=$SECONDS
+
+fail() { echo "backup FAILED: $*" >&2; exit 1; }
+
+mkdir -p "$DEST"
+mkdir "$TMP"
+trap 'rm -rf "$TMP"' EXIT
+
+summary=()
+dump() { # <name> <compose service>
+  local name=$1 svc=$2
+  local container="$PROJECT-$svc-1"
+  local out="$TMP/$name-$STAMP.dump"
+  local listing tables bytes t0=$SECONDS
+
+  [ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null)" = true ] \
+    || fail "$container is not running"
+  # stdin from /dev/null: docker exec must not read this script's stdin.
+  timeout 1200 docker exec "$container" pg_dump -U postgres -d postgres -Fc < /dev/null > "$out" \
+    || fail "pg_dump of $name exited non-zero"
+
+  # Readability check: the dump's own table of contents, read back by the
+  # pg_restore that matches the server version.
+  listing=$(timeout 300 docker exec -i "$container" pg_restore -l < "$out") \
+    || fail "pg_restore -l could not read the $name dump"
+  tables=$(grep -c 'TABLE DATA' <<< "$listing" || true)
+  [ "${tables:-0}" -gt 0 ] || fail "$name dump lists no TABLE DATA entries"
+  bytes=$(stat -c %s "$out")
+
+  # pg_dump leaves out roles, so a dump that GRANTs to an app role cannot be
+  # restored cleanly on a fresh server. Keep the roles and their attributes,
+  # never their passwords: those live in the deploy .env and are set again
+  # after a restore.
+  timeout 120 docker exec "$container" pg_dumpall -U postgres --globals-only --no-role-passwords \
+    < /dev/null > "$TMP/$name-globals-$STAMP.sql" || fail "pg_dumpall --globals-only of $name"
+  grep -q '^CREATE ROLE postgres;' "$TMP/$name-globals-$STAMP.sql" \
+    || fail "$name globals carry no CREATE ROLE postgres line"
+  summary+=("$name=${bytes}B/${tables} tables/$((SECONDS - t0))s")
+}
+
+dump mind mind-db
+dump apl apl-db
+
+( cd "$TMP" && sha256sum -- *.dump *.sql > SHA256SUMS ) || fail "sha256sum"
+mv "$TMP" "$DEST/$STAMP"
+trap - EXIT
+
+# Retention runs only after a verified set landed, so a failing night never
+# eats into the history. -mtime +N means "N+1 or more whole days old".
+pruned=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '2*Z' -mtime +"$((KEEP_DAYS - 1))" -print -exec rm -rf {} + | wc -l)
+find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '.incoming-*' -mmin +720 -exec rm -rf {} +
+kept=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '2*Z' | wc -l)
+
+echo "backup ok: $STAMP ${summary[*]} kept=$kept pruned=$pruned took=$((SECONDS - START))s"
