@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily pg_dump of the AgenticMind and APL databases
+
+[Timer]
+# Daytime on purpose: the off-site copy is pulled by a laptop, which is awake
+# in the day. pg_dump takes an MVCC snapshot and does not block writers.
+OnCalendar=*-*-* 10:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

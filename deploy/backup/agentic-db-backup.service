@@ -1,0 +1,9 @@
+[Unit]
+Description=pg_dump of the AgenticMind and APL databases
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/agentic-db-backup
+TimeoutStartSec=45min
