@@ -98,7 +98,10 @@ services:
   mind-db:
     image: timescale/timescaledb-ha:pg17
     restart: unless-stopped
-    environment: { POSTGRES_PASSWORD: mysecretpassword }
+    # Superuser password. Postgres applies POSTGRES_PASSWORD only when it initialises
+    # an empty volume; `agentic up` sets the role to it on an existing one
+    # (db-superuser-password.sql), so .env stays the one source.
+    environment: { POSTGRES_PASSWORD: "${MIND_DB_PASSWORD:?MIND_DB_PASSWORD is required}" }
     volumes:
       - mind-pgdata:/home/postgres/pgdata
       - ../vendor/AgenticMind/scripts/db-init:/docker-entrypoint-initdb.d:ro
@@ -116,7 +119,7 @@ services:
     working_dir: /app
     entrypoint: ["bunx", "drizzle-kit", "migrate"]
     environment:
-      DATABASE_URL: postgresql://postgres:mysecretpassword@mind-db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${MIND_DB_PASSWORD:?MIND_DB_PASSWORD is required}@mind-db:5432/postgres
     restart: "no"
 
   # One-shot: provision the runtime login agenticmind_rt (no superuser, no
@@ -127,9 +130,12 @@ services:
     depends_on:
       mind-migrate: { condition: service_completed_successfully }
     entrypoint: ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
-                 "postgresql://postgres:mysecretpassword@mind-db:5432/postgres",
+                 "postgresql://postgres@mind-db:5432/postgres",
                  "-f", "/mind-db-roles.sql"]
     environment:
+      # the superuser password goes in the environment, not in the URL above: argv
+      # is visible in `ps` and `docker inspect`
+      PGPASSWORD: ${MIND_DB_PASSWORD:?MIND_DB_PASSWORD is required}
       MIND_RT_PASSWORD: ${MIND_RT_PASSWORD:?MIND_RT_PASSWORD is required}
     volumes:
       - ./mind-db-roles.sql:/mind-db-roles.sql:ro
@@ -213,7 +219,7 @@ services:
   apl-db:
     image: timescale/timescaledb-ha:pg17
     restart: unless-stopped
-    environment: { POSTGRES_PASSWORD: postgres }
+    environment: { POSTGRES_PASSWORD: "${APL_DB_PASSWORD:?APL_DB_PASSWORD is required}" }
     volumes: ["apl-pgdata:/home/postgres/pgdata"]
     ports: ["127.0.0.1:${APL_PG_PORT:-5439}:5432"]
     healthcheck:
@@ -228,7 +234,7 @@ services:
     build: { context: ../vendor/AgenticPerformance, dockerfile: apps/ingest/Dockerfile }
     entrypoint: ["bunx", "drizzle-kit", "migrate"]
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@apl-db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${APL_DB_PASSWORD:?APL_DB_PASSWORD is required}@apl-db:5432/postgres
     restart: "no"
 
   apl-ingest:
@@ -237,7 +243,7 @@ services:
       apl-migrate: { condition: service_completed_successfully }
     build: { context: ../vendor/AgenticPerformance, dockerfile: apps/ingest/Dockerfile }
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@apl-db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${APL_DB_PASSWORD:?APL_DB_PASSWORD is required}@apl-db:5432/postgres
       PORT: "4319"
     ports: ["127.0.0.1:${APL_INGEST_PORT:-4319}:4319"]
     healthcheck:
@@ -252,7 +258,7 @@ services:
       apl-migrate: { condition: service_completed_successfully }
     build: { context: ../vendor/AgenticPerformance, dockerfile: apps/worker/Dockerfile }
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@apl-db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${APL_DB_PASSWORD:?APL_DB_PASSWORD is required}@apl-db:5432/postgres
       APL_CHAT_BASE_URL: http://gateway:8787/v1
       APL_CHAT_API_KEY: ${MIND_GATEWAY_KEY:-platform}
 
@@ -284,8 +290,10 @@ services:
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-fleet,scan}
       MIND_PG_HOST: mind-db
       MIND_PG_PORT: "5432"
+      MIND_PG_PASSWORD: ${MIND_DB_PASSWORD:?MIND_DB_PASSWORD is required}
       APL_PG_HOST: apl-db
       APL_PG_PORT: "5432"
+      APL_PG_PASSWORD: ${APL_DB_PASSWORD:?APL_DB_PASSWORD is required}
       GATEWAY_EVIDENCE_FILE: /gateway-data/evidence.jsonl
       MANIFEST_SARIF: /run-data/agenticmind.sarif
       # dev-cockpit bridge: the host writes a portfolio snapshot here (agentic snapshot),

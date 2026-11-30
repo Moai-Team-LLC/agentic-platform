@@ -7,7 +7,8 @@
  *   & memory (AgenticMind). Read-only; degrades gracefully when a service is down.
  *
  * Configured entirely by env (the `agentic` CLI wires these):
- *   MIND_URL, MIND_PG_PORT, APL_PG_PORT, GATEWAY_DIR, ASSURANCE_DIR, CONSOLE_PORT
+ *   MIND_URL, MIND_PG_PORT, APL_PG_PORT, GATEWAY_DIR, ASSURANCE_DIR, CONSOLE_PORT,
+ *   MIND_PG_PASSWORD, APL_PG_PASSWORD (required: the databases' superuser passwords)
  */
 import { SQL } from "bun"
 import { readFileSync, existsSync, statSync } from "node:fs"
@@ -32,8 +33,19 @@ const PORTFOLIO_FILE = process.env.PORTFOLIO_FILE ?? "/cockpit/snapshot.json"
 const PHASES_FILE = process.env.PHASES_FILE ?? "/cockpit/phases.json"
 const PROJECTS_FILE = process.env.PROJECTS_FILE ?? "/cockpit/projects.json"
 
-const aplSql = new SQL(`postgresql://postgres:postgres@${APL_PG_HOST}:${APL_PG}/postgres`)
-const mindSql = new SQL(`postgresql://postgres:mysecretpassword@${MIND_PG_HOST}:${MIND_PG}/postgres`)
+// The superuser passwords come from the deploy .env through compose. There is no
+// default: a console started without them stops here, loudly, instead of every
+// database panel quietly reading as empty.
+const required = (name: string): string => {
+  const v = process.env[name]
+  if (!v) throw new Error(`${name} is required (deploy/docker-compose.yml sets it from .env)`)
+  return encodeURIComponent(v)
+}
+const APL_PG_PASSWORD = required("APL_PG_PASSWORD")
+const MIND_PG_PASSWORD = required("MIND_PG_PASSWORD")
+
+const aplSql = new SQL(`postgresql://postgres:${APL_PG_PASSWORD}@${APL_PG_HOST}:${APL_PG}/postgres`)
+const mindSql = new SQL(`postgresql://postgres:${MIND_PG_PASSWORD}@${MIND_PG_HOST}:${MIND_PG}/postgres`)
 
 const up = async (url: string): Promise<boolean> => {
   try {
