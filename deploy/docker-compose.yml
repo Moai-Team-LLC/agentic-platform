@@ -185,8 +185,10 @@ services:
       CHAT_MODEL_SIMPLE: openrouter/openai/gpt-4o-mini
       CHAT_MODEL_COMPLEX: openrouter/openai/gpt-4o
       # §1a decorrelation: verify judges run on a DIFFERENT family (Google) than the
-      # OpenAI generators, through the same gateway. Proven egress: gemini-2.5-flash.
-      CHAT_JUDGE_MODEL: openrouter/google/gemini-2.5-flash
+      # OpenAI generators, through the same gateway. gemini-2.5-flash was retired by
+      # OpenRouter (404 "no provider serves this model", 08.12.2026); 3.8-flash is its
+      # current successor and returns strict JSON (probed through bifrost before pinning).
+      CHAT_JUDGE_MODEL: openrouter/google/gemini-3.8-flash
       # actually run the decorrelated verify judge (else CHAT_JUDGE_MODEL is dormant)
       KNOWLEDGE_FAITHFULNESS_TIER_B: "true"
       KNOWLEDGE_CARDS_ENABLED: "true"
@@ -229,7 +231,7 @@ services:
       CHAT_MODEL_SIMPLE: openrouter/openai/gpt-4o-mini
       CHAT_MODEL_COMPLEX: openrouter/openai/gpt-4o
       # §1a decorrelation: verify judges run on Google, not the OpenAI generators.
-      CHAT_JUDGE_MODEL: openrouter/google/gemini-2.5-flash
+      CHAT_JUDGE_MODEL: openrouter/google/gemini-3.8-flash
       EMBED_PROVIDER: openai
       EMBED_BASE_URL: http://embeddings:11434/v1
       EMBED_API_KEY: ollama
