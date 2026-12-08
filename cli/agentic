@@ -28,12 +28,23 @@ load_env() {
   # ports and profile set; the platform's own instance is the default)
   export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-agentic-platform}"
   export COMPOSE_PROFILES="${COMPOSE_PROFILES:-fleet,scan}"
+  # every command that calls `dc` needs the required secrets: compose refuses to
+  # interpolate an unset ${VAR:?}, even for `down`, `ps` or `exec`
+  gen_required_secrets
   [ -n "${OPENROUTER_API_KEY:-}" ] || { warn "OPENROUTER_API_KEY is empty in $ENVF"; return 1; }
 }
-setenv() { local v="$1" val="$2"; grep -q "^$v=" "$ENVF" && perl -i -pe "s#^$v=.*#$v=$val#" "$ENVF" || printf '%s=%s\n' "$v" "$val" >> "$ENVF"; }
+# the value travels in the environment, not in perl's argv (visible in `ps`)
+setenv() { local v="$1" val="$2"; grep -q "^$v=" "$ENVF" && K="$v" V="$val" perl -i -pe 's/^\Q$ENV{K}\E=.*/$ENV{K}=$ENV{V}/' "$ENVF" || printf '%s=%s\n' "$v" "$val" >> "$ENVF"; }
 # generate a secret only if missing; persist via setenv (append-or-replace) so it
 # is written even when the .env line is absent, not just when it's present-but-empty.
 gen_secret() { local v="$1" val; val="$(grep -E "^$v=" "$ENVF" | cut -d= -f2-)"; [ -z "$val" ] && { val="$(openssl rand -hex 32)"; setenv "$v" "$val"; export "$v=$val"; }; return 0; }
+# The one list of secrets deploy/docker-compose.yml requires (${VAR:?}). CI compares
+# this function's body with the compose file, so keep every call on its own line here.
+gen_required_secrets() {
+  gen_secret AUTH_SECRET
+  gen_secret AGW_VAULT_KEY
+  gen_secret MIND_RT_PASSWORD
+}
 wait_h() { local url="$1" name="$2" i=0; until curl -fsS --max-time 2 "$url" >/dev/null 2>&1 || [ $i -ge 60 ]; do sleep 2; i=$((i+1)); done; if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then ok "$name up"; return 0; else warn "$name not healthy — agentic logs"; return 1; fi; }
 json_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 # extract the answer text from an MCP streamable-HTTP (SSE) response on stdin.
@@ -68,7 +79,6 @@ gw_key_ok() {
 
 cmd_up() {
   load_env || return 1
-  gen_secret AUTH_SECRET; gen_secret AGW_VAULT_KEY
   mkdir -p "$EMBED_CACHE_DIR" "$ROOT/.run"
   local fails=0
 
@@ -131,9 +141,17 @@ cmd_token() {
   # Mint INSIDE the running mind container: its image carries the workspace deps and
   # DATABASE_URL/AUTH_SECRET, so this works from a FRESH CLONE with no host-side
   # `bun install` of the AgenticMind monorepo (which the host path required).
-  dc cp "$ROOT/vendor/AgenticMind/scripts/issue-mcp-token.ts" mind-server:/app/apps/server/_mint.ts >/dev/null 2>&1 \
-    || { warn "mind engine not up — run: agentic up"; return 1; }
-  dc exec -T -w /app/apps/server mind-server bun run _mint.ts --label "${1:-platform}" --ttl-days 365
+  # The image's scripts/mint-token.ts needs an explicit tenant (the runtime login has
+  # an EMPTY default tenant, so a row without one is refused) and writes the token
+  # only to a new 0600 file. Read that file once, remove it, print the token as before;
+  # the `minted jti=…` line goes to stderr so stdout carries just the token.
+  local out="/tmp/agentic-token-$$-$RANDOM"
+  dc exec -T -w /app/apps/server mind-server bun scripts/mint-token.ts \
+    --tenant 00000000-0000-0000-0000-000000000000 --out "$out" \
+    --scopes knowledge:read,knowledge:write,knowledge:signal,memory:read,memory:write \
+    --label "${1:-platform}" --ttl-days 365 </dev/null >&2 \
+    || { warn "token mint failed — is the mind engine up? run: agentic up"; return 1; }
+  dc exec -T mind-server sh -c 'cat "$1" && echo; rm -f "$1"' sh "$out" </dev/null
 }
 
 # aggregate health verdict + per-service states — the fast "is it ok?" from the terminal
@@ -302,7 +320,7 @@ cmd_init() {
     setenv APL_INGEST_PORT "$((base+3))"; setenv CONSOLE_PORT "$((base+4))"
     setenv OPS_PORT "$((base+6))"; setenv MIND_PG_PORT "$((base+7))"; setenv APL_PG_PORT "$((base+8))"
   fi
-  gen_secret AUTH_SECRET; gen_secret AGW_VAULT_KEY
+  gen_required_secrets
   ok "instance '$name-engine' initialized (profiles: core+$profiles$( [ -n "$base" ] && echo ", ports $base-$((base+8))" ))"
   echo "     next: 1) put OPENROUTER_API_KEY=… into .env"
   echo "           2) agentic up        3) agentic doctor        4) agentic handout"
