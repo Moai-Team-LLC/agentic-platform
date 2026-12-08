@@ -206,11 +206,11 @@ cmd_doctor() {
   local rc; rc="$(curl -fsS --max-time 25 -X POST "http://127.0.0.1:${GATEWAY_PORT:-8787}/v1/chat/completions" \
     -H "Authorization: Bearer ${MIND_GATEWAY_KEY:-}" -H "Content-Type: application/json" \
     -d '{"model":"openrouter/openai/gpt-4o-mini","messages":[{"role":"user","content":"reply OK"}],"max_tokens":3}' 2>/dev/null || true)"
-  if printf '%s' "$rc" | grep -q '"choices"'; then ok "gateway → OpenRouter routing works (spent a few cents)"; else bad "gateway routing FAILED (stale key or upstream down) — agentic logs gateway"; fail=1; fi
+  if grep -q '"choices"' <<< "$rc"; then ok "gateway → OpenRouter routing works (spent a few cents)"; else bad "gateway routing FAILED (stale key or upstream down) — agentic logs gateway"; fail=1; fi
   local tl; tl="$(curl -fsS --max-time 8 -X POST "http://127.0.0.1:${MIND_PORT:-4390}/mcp" \
     -H "Authorization: Bearer ${HEARTBEAT_TOKEN:-}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' 2>/dev/null || true)"
-  if printf '%s' "$tl" | grep -q 'kl_ask_global'; then ok "Claude's MCP path (AgenticMind) works — tools present"; else bad "MCP tools/list FAILED — Claude can't reach Mind (token stale? run: agentic up)"; fail=1; fi
+  if grep -q 'kl_ask_global' <<< "$tl"; then ok "Claude's MCP path (AgenticMind) works — tools present"; else bad "MCP tools/list FAILED — Claude can't reach Mind (token stale? run: agentic up)"; fail=1; fi
   echo
   [ "$fail" -eq 0 ] && ok "All readiness checks passed." || { warn "Some checks FAILED — see above."; return 1; }
 }
@@ -283,7 +283,7 @@ PY
         -H "Authorization: Bearer $HEARTBEAT_TOKEN" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
         --data-binary @"$cpath" 2>/dev/null)"
       rm -f "$cpath"
-      if printf '%s' "$resp" | grep -q '"result"' && ! printf '%s' "$resp" | grep -q '"isError":true'; then ok "$ctitle"; else any_fail=1; bad "$ctitle"; fi
+      if grep -q '"result"' <<< "$resp" && ! grep -q '"isError":true' <<< "$resp"; then ok "$ctitle"; else any_fail=1; bad "$ctitle"; fi
     done <<< "$chunks"
     [ "$any_fail" -eq 0 ] && okn=$((okn+1)) || failn=$((failn+1))
   done
@@ -330,7 +330,7 @@ cmd_restore() {
 cmd_init() {
   local name="${1:-}" base="${2:-}" profiles="${3:-scan}"
   [ -n "$name" ] || { warn "usage: agentic init <name> [port-base] [profiles]"; return 1; }
-  printf '%s' "$name" | grep -qE '^[a-z0-9][a-z0-9-]*$' || { warn "name must be [a-z0-9-]"; return 1; }
+  grep -qE '^[a-z0-9][a-z0-9-]*$' <<< "$name" || { warn "name must be [a-z0-9-]"; return 1; }
   if [ -f "$ENVF" ] && grep -q '^COMPOSE_PROJECT_NAME=' "$ENVF"; then
     warn "already initialized as '$(grep '^COMPOSE_PROJECT_NAME=' "$ENVF" | cut -d= -f2)' — refusing to overwrite .env"; return 1
   fi
@@ -412,7 +412,7 @@ cmd_update() {
   local paths; paths="$(git config -f .gitmodules --get-regexp path | awk '{print $2}')" any=0
   for p in $paths; do
     local nm="${p#vendor/}"
-    [ -z "$*" ] || printf ' %s ' "$*" | grep -q " $nm " || continue
+    [ -z "$*" ] || grep -q " $nm " <<< " $* " || continue
     git -C "$p" fetch -q origin 2>/dev/null
     git -C "$p" remote set-head origin -a >/dev/null 2>&1 || true
     local up n; up="$(git -C "$p" rev-parse origin/HEAD 2>/dev/null || git -C "$p" rev-parse origin/main 2>/dev/null)"
@@ -500,7 +500,7 @@ PLIST
   touch "$app"  # nudge Finder/LaunchServices to refresh
   ok "app → $app"
   # 4) pin to the Dock (skip if already pinned)
-  if ! defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q "Agentic Console.app"; then
+  if ! grep -q "Agentic Console.app" < <(defaults read com.apple.dock persistent-apps 2>/dev/null); then
     defaults write com.apple.dock persistent-apps -array-add \
       "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>$app</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>"
     killall Dock 2>/dev/null
