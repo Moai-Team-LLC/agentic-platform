@@ -5,7 +5,7 @@ import { once } from "node:events"
 import { createServer, request as httpRequest } from "node:http"
 import { test } from "node:test"
 import { createKeyStore, verifyAccessJwt } from "./access-jwt.mjs"
-import { createHandler, loadConfig } from "./edge.mjs"
+import { BUSY_TEXT, createHandler, loadConfig } from "./edge.mjs"
 import { checkClientMessage, filterToolList, rewriteSse, rewriteToolArguments } from "./policy.mjs"
 
 const TEAM = "https://team-x.cloudflareaccess.com"
@@ -126,10 +126,11 @@ test("SSE replies are rewritten event by event", () => {
 })
 
 // ── the handler end to end, with a fake brain ─────────────────────────────
-const startEdge = async ({ brain }) => {
+const startEdge = async ({ brain, extra = {} }) => {
   const config = loadConfig("routes.json", (p) =>
     p === "routes.json"
       ? JSON.stringify({
+          ...extra,
           accessTeamDomain: TEAM,
           allowedEmails: [EMAIL.toUpperCase()],
           upstream: "http://brain.test/mcp",
@@ -169,7 +170,35 @@ const startEdge = async ({ brain }) => {
     })
   const post = (host, body, headers = {}) =>
     call({ host, headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body: JSON.stringify(body) })
-  return { server, calls, audit, post, call }
+  // Sends a call, waits for the first bytes of the reply, then hangs up (ChatGPT giving up).
+  const abandon = (host, body, headers = {}) =>
+    new Promise((resolve) => {
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/mcp",
+          agent: false,
+          headers: { host, "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+        },
+        (res) => {
+          res.once("data", () => {
+            req.destroy()
+            resolve()
+          })
+        },
+      )
+      req.on("error", () => {})
+      req.write(JSON.stringify(body))
+      req.end()
+    })
+  // Held replies keep sockets open; a failing test must still let the process exit.
+  const stop = () => {
+    server.closeAllConnections?.()
+    server.close()
+  }
+  return { server, calls, audit, post, call, abandon, stop }
 }
 
 const jsonBrain = (result) => async () =>
@@ -306,4 +335,191 @@ test("config refuses an empty token file and a non-Access team domain", () => {
   assert.throws(() => loadConfig("c", (p) => (p === "c" ? JSON.stringify(base) : "  \n")), /token file/u)
   assert.throws(() => loadConfig("c", (p) => (p === "c" ? JSON.stringify({ ...base, accessTeamDomain: "https://evil.com" }) : "t")), /accessTeamDomain/u)
   assert.throws(() => loadConfig("c", (p) => (p === "c" ? JSON.stringify({ ...base, allowedEmails: [] }) : "t")), /allowedEmails/u)
+})
+
+// ── concurrency gate ──────────────────────────────────────────────────────
+const AUTH = () => ({ "cf-access-jwt-assertion": makeJwt() })
+const toolCall = (id, name = "kl_search") => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { q: "x" } } })
+
+/** A brain whose replies wait until the test lets each one go. */
+const heldBrain = () => {
+  const pending = []
+  let inFlight = 0
+  let peak = 0
+  const brain = () => {
+    inFlight += 1
+    peak = Math.max(peak, inFlight)
+    return new Promise((resolve) => {
+      pending.push(() => {
+        inFlight -= 1
+        resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } }), { headers: { "content-type": "application/json" } }))
+      })
+    })
+  }
+  return { brain, pending, peak: () => peak }
+}
+
+const until = async (cond, ms = 3000) => {
+  const end = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("condition not met in time")
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+const settle = () => new Promise((r) => setTimeout(r, 80))
+
+test("at most two tool calls reach the brain at once; a third waits for a free slot", { timeout: 10000 }, async () => {
+  const b = heldBrain()
+  const e = await startEdge({ brain: b.brain, extra: { maxConcurrentCalls: 2, maxQueuedCalls: 4, queueWaitMs: 3000 } })
+  try {
+    const replies = [1, 2, 3].map((id) => e.post("p.example.com", toolCall(id), AUTH()))
+    await until(() => e.calls.length === 2)
+    await settle()
+    assert.equal(e.calls.length, 2, "the third call must wait")
+    b.pending.shift()()
+    await until(() => e.calls.length === 3)
+    b.pending.splice(0).forEach((go) => go())
+    const done = await Promise.all(replies)
+    assert.deepEqual(done.map((r) => r.status), [200, 200, 200])
+    assert.equal(b.peak(), 2)
+    assert.ok(e.audit.some((a) => a.decision === "allow" && a.waitMs >= 50), "the wait is recorded in the audit line")
+  } finally {
+    b?.pending.splice(0).forEach((go) => go())
+    e.stop()
+  }
+})
+
+test("past the queue a tool call gets a readable busy error and never reaches the brain", { timeout: 10000 }, async () => {
+  const b = heldBrain()
+  const e = await startEdge({ brain: b.brain, extra: { maxConcurrentCalls: 1, maxQueuedCalls: 1, queueWaitMs: 3000 } })
+  try {
+    const first = e.post("p.example.com", toolCall(1), AUTH())
+    await until(() => e.calls.length === 1)
+    const second = e.post("p.example.com", toolCall(2), AUTH())
+    await settle()
+    const third = await e.post("p.example.com", toolCall(3), AUTH())
+    assert.equal(third.status, 200)
+    const body = await third.json()
+    assert.deepEqual(body, { jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: BUSY_TEXT }], isError: true } })
+    assert.equal(e.calls.length, 1)
+    assert.ok(e.audit.some((a) => a.decision === "busy" && a.tool === "kl_search"))
+    b.pending.shift()()
+    await until(() => e.calls.length === 2)
+    b.pending.shift()()
+    assert.equal((await first).status, 200)
+    assert.equal((await second).status, 200)
+  } finally {
+    b?.pending.splice(0).forEach((go) => go())
+    e.stop()
+  }
+})
+
+test("a tool call that waits longer than queueWaitMs gets the busy error", { timeout: 10000 }, async () => {
+  const b = heldBrain()
+  const e = await startEdge({ brain: b.brain, extra: { maxConcurrentCalls: 1, maxQueuedCalls: 4, queueWaitMs: 150 } })
+  try {
+    const first = e.post("p.example.com", toolCall(1), AUTH())
+    await until(() => e.calls.length === 1)
+    const late = await e.post("p.example.com", toolCall(2), AUTH())
+    assert.equal((await late.json()).result.content[0].text, BUSY_TEXT)
+    assert.equal(e.calls.length, 1)
+    b.pending.shift()()
+    assert.equal((await first).status, 200)
+  } finally {
+    b?.pending.splice(0).forEach((go) => go())
+    e.stop()
+  }
+})
+
+test("handshakes and listings are not held behind busy tool calls", { timeout: 10000 }, async () => {
+  const b = heldBrain()
+  const brain = (init) => (String(init.body).includes('"tools/call"') ? b.brain() : jsonBrain(TOOLS)())
+  const e = await startEdge({ brain, extra: { maxConcurrentCalls: 1, maxQueuedCalls: 0, queueWaitMs: 3000 } })
+  try {
+    const first = e.post("p.example.com", toolCall(1), AUTH())
+    await until(() => e.calls.length === 1)
+    const list = await e.post("p.example.com", { jsonrpc: "2.0", id: 2, method: "tools/list" }, AUTH())
+    assert.equal(list.status, 200)
+    const names = (await list.json()).result.tools.map((t) => t.name)
+    assert.ok(names.length > 0, `tools: ${names.join(", ")}`)
+    b.pending.shift()()
+    assert.equal((await first).status, 200)
+  } finally {
+    b?.pending.splice(0).forEach((go) => go())
+    e.stop()
+  }
+})
+
+test("a tool call the client abandons keeps its slot until the brain finishes", { timeout: 10000 }, async () => {
+  const b = null
+  let finishFirst
+  let cancelled = false
+  const enc = new TextEncoder()
+  const brain = (init) => {
+    if (finishFirst !== undefined) return jsonBrain({ content: [] })()
+    const stream = new ReadableStream({
+      start(c) {
+        // Like real fetch: aborting the request errors the reply stream.
+        init.signal?.addEventListener("abort", () => {
+          cancelled = true
+          c.error(new Error("aborted"))
+        })
+        c.enqueue(enc.encode(": working\n\n"))
+        let closed = false
+        finishFirst = () => {
+          if (closed) return
+          closed = true
+          c.enqueue(enc.encode('data: {"jsonrpc":"2.0","id":1,"result":{"content":[]}}\n\n'))
+          c.close()
+        }
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    return Promise.resolve(new Response(stream, { headers: { "content-type": "text/event-stream" } }))
+  }
+  const e = await startEdge({ brain, extra: { maxConcurrentCalls: 1, maxQueuedCalls: 4, queueWaitMs: 3000 } })
+  try {
+    await e.abandon("p.example.com", toolCall(1), AUTH())
+    await until(() => e.audit.length > 0 || cancelled || e.calls.length > 0)
+    const second = e.post("p.example.com", toolCall(2), AUTH())
+    await settle()
+    await settle()
+    assert.equal(cancelled, false, "the brain's reply is drained, not cancelled")
+    assert.equal(e.calls.length, 1, "the abandoned call still holds the only slot")
+    finishFirst()
+    assert.equal((await second).status, 200)
+    assert.equal(e.calls.length, 2)
+    await until(() => e.audit.some((a) => a.abandoned === true && a.decision === "allow"))
+  } finally {
+    b?.pending.splice(0).forEach((go) => go())
+    finishFirst?.()
+    e.stop()
+  }
+})
+
+test("both routes share one cap: they reach the same brain", { timeout: 10000 }, async () => {
+  const b = heldBrain()
+  const e = await startEdge({ brain: b.brain, extra: { maxConcurrentCalls: 1, maxQueuedCalls: 0, queueWaitMs: 3000 } })
+  try {
+    const personal = e.post("p.example.com", toolCall(1), AUTH())
+    await until(() => e.calls.length === 1)
+    const work = await e.post("w.example.com", toolCall(2), { "cf-access-jwt-assertion": makeJwt({ aud: [AUD_W] }) })
+    assert.equal((await work.json()).result.content[0].text, BUSY_TEXT)
+    assert.equal(e.calls.length, 1)
+    b.pending.shift()()
+    assert.equal((await personal).status, 200)
+  } finally {
+    b.pending.splice(0).forEach((go) => go())
+    e.stop()
+  }
+})
+
+test("config refuses a zero concurrency cap", () => {
+  const read = (p) =>
+    p === "r.json"
+      ? JSON.stringify({ accessTeamDomain: TEAM, allowedEmails: [EMAIL], maxConcurrentCalls: 0, routes: [{ host: "p", aud: "a", tokenFile: "t" }] })
+      : "tok"
+  assert.throws(() => loadConfig("r.json", read), /maxConcurrentCalls/)
 })

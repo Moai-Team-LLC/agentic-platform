@@ -5,6 +5,9 @@
   "accessTeamDomain": "https://YOUR-TEAM.cloudflareaccess.com",
   "allowedEmails": ["you@example.com"],
   "ratePerMinute": 120,
+  "maxConcurrentCalls": 2,
+  "maxQueuedCalls": 4,
+  "queueWaitMs": 30000,
   "routes": [
     {
       "name": "personal",

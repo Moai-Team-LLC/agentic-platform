@@ -60,6 +60,9 @@ export const loadConfig = (path, readFile = (p) => readFileSync(p, "utf8")) => {
     upstream,
     routes,
     ratePerMinute: Number(raw.ratePerMinute ?? 120),
+    maxConcurrentCalls: intAtLeast(raw.maxConcurrentCalls, 2, 1, "maxConcurrentCalls", fail),
+    maxQueuedCalls: intAtLeast(raw.maxQueuedCalls, 4, 0, "maxQueuedCalls", fail),
+    queueWaitMs: intAtLeast(raw.queueWaitMs, 30 * 1000, 1, "queueWaitMs", fail),
   }
 }
 
@@ -77,6 +80,80 @@ const createLimiter = (perMinute, now) => {
     return w.count <= perMinute
   }
 }
+
+const intAtLeast = (value, fallback, min, name, fail) => {
+  const n = value === undefined ? fallback : Number(value)
+  if (!Number.isInteger(n) || n < min) fail(`${name} must be an integer >= ${min}`)
+  return n
+}
+
+/**
+ * Caps how many tools/call run in the brain at once, across all routes: every route
+ * reaches the same brain, which shares two
+ * CPUs with its embedding model, and ChatGPT fires calls in bursts: on 29.12.2026 38
+ * calls in six minutes took a median 37 s and up to 267 s, slowing every other client of
+ * the same brain. Waiters queue briefly; past the queue or the wait they get a tool error.
+ */
+const createGate = ({ max, queueMax, waitMs }) => {
+  const lanes = new Map()
+  const lane = (key) => {
+    let l = lanes.get(key)
+    if (!l) lanes.set(key, (l = { active: 0, waiting: [] }))
+    return l
+  }
+  // A slot freed by one call goes straight to the oldest waiter, so `active` never dips.
+  const releaser = (l) => {
+    let used = false
+    return () => {
+      if (used) return
+      used = true
+      const next = l.waiting.shift()
+      if (next) {
+        clearTimeout(next.timer)
+        next.resolve(releaser(l))
+      } else {
+        l.active -= 1
+      }
+    }
+  }
+  return {
+    acquire(key) {
+      const l = lane(key)
+      if (l.active < max) {
+        l.active += 1
+        return Promise.resolve(releaser(l))
+      }
+      if (l.waiting.length >= queueMax) return Promise.resolve(null)
+      return new Promise((resolve) => {
+        const w = { resolve, timer: undefined }
+        w.timer = setTimeout(() => {
+          l.waiting.splice(l.waiting.indexOf(w), 1)
+          resolve(null)
+        }, waitMs)
+        l.waiting.push(w)
+      })
+    },
+  }
+}
+
+export const BUSY_TEXT = "The brain is busy with other requests right now. Retry this call in about a minute."
+
+/** A tool error (not a JSON-RPC error): the model reads it and can retry, the connector stays up. */
+const busyReply = (payload) => {
+  const answer = (m) => ({ jsonrpc: "2.0", id: m?.id ?? null, result: { content: [{ type: "text", text: BUSY_TEXT }], isError: true } })
+  return Array.isArray(payload) ? payload.filter((m) => m && m.id !== undefined).map(answer) : answer(payload)
+}
+
+const waitDrainOrClose = (res) =>
+  new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done)
+      res.off("close", done)
+      resolve()
+    }
+    res.on("drain", done)
+    res.on("close", done)
+  })
 
 const readBody = (req) =>
   new Promise((resolve, reject) => {
@@ -113,6 +190,7 @@ const toolOf = (payload) => {
 export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(), keyStore, audit = log }) => {
   const keys = keyStore ?? createKeyStore({ certsUrl: config.certsUrl, fetchImpl, now })
   const allow = createLimiter(config.ratePerMinute, now)
+  const gate = createGate({ max: config.maxConcurrentCalls, queueMax: config.maxQueuedCalls, waitMs: config.queueWaitMs })
 
   return async (req, res) => {
     const started = now()
@@ -167,6 +245,7 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
 
     let body
     let rewriteReply = false
+    let callPayload = null
     if (req.method === "POST") {
       let payload
       try {
@@ -190,6 +269,25 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
       const forwarded = checked.map((c) => c.message)
       body = JSON.stringify(Array.isArray(payload) ? forwarded : forwarded[0])
       rewriteReply = messages.some((m) => m?.method === "tools/list")
+      if (messages.some((m) => m?.method === "tools/call")) callPayload = payload
+    }
+
+    // Only tool calls do the brain's heavy work; handshakes and listings never wait.
+    let release = null
+    if (callPayload) {
+      const waitStarted = now()
+      release = await gate.acquire(config.upstream)
+      entry.waitMs = now() - waitStarted
+      if (!release) {
+        sendJson(res, 200, busyReply(callPayload))
+        finish(200, "busy")
+        return
+      }
+      if (req.socket?.destroyed) {
+        release()
+        finish(499, "client-gone-while-waiting")
+        return
+      }
     }
 
     const headers = { authorization: `Bearer ${route.token}` }
@@ -201,13 +299,18 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
     res.on("close", () => {
-      if (!res.writableFinished) controller.abort()
+      if (res.writableFinished) return
+      entry.abandoned = true
+      // A tool call keeps reading the brain to the end: the brain finishes an abandoned
+      // call anyway, so its slot must stay taken until it does (the 5-minute cap still holds).
+      if (!release) controller.abort()
     })
     let upstream
     try {
       upstream = await fetchImpl(config.upstream, { method: req.method, headers, body, signal: controller.signal })
     } catch {
       clearTimeout(timer)
+      release?.()
       sendJson(res, 502, { error: "brain unavailable" })
       finish(502, "upstream-error")
       return
@@ -218,6 +321,7 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
       // 401 back would send ChatGPT into a pointless OAuth retry against Access.
       clearTimeout(timer)
       await upstream.body?.cancel().catch(() => {})
+      release?.()
       sendJson(res, 502, { error: "brain refused the edge credential" })
       finish(502, `upstream-auth-${upstream.status}`)
       return
@@ -250,10 +354,11 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
         res.writeHead(upstream.status, outHeaders)
         if (upstream.body) {
           for await (const chunk of upstream.body) {
-            if (!res.write(chunk)) await new Promise((r) => res.once("drain", r))
+            if (entry.abandoned) continue // client gone: drain the brain's reply to free the slot
+            if (!res.write(chunk)) await waitDrainOrClose(res)
           }
         }
-        res.end()
+        if (!entry.abandoned) res.end()
       }
       finish(upstream.status, "allow")
     } catch {
@@ -262,6 +367,7 @@ export const createHandler = ({ config, fetchImpl = fetch, now = () => Date.now(
       finish(502, "upstream-stream-error")
     } finally {
       clearTimeout(timer)
+      release?.()
     }
   }
 }
