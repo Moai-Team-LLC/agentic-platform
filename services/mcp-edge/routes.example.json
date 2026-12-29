@@ -1,0 +1,22 @@
+{
+  "listenHost": "127.0.0.1",
+  "listenPort": 4395,
+  "upstream": "http://127.0.0.1:4390/mcp",
+  "accessTeamDomain": "https://YOUR-TEAM.cloudflareaccess.com",
+  "allowedEmails": ["you@example.com"],
+  "ratePerMinute": 120,
+  "routes": [
+    {
+      "name": "personal",
+      "host": "mind-personal.example.com",
+      "aud": "ACCESS-APP-AUD-TAG-FOR-THIS-HOST",
+      "tokenFile": "/etc/mcp-edge/personal.token"
+    },
+    {
+      "name": "work",
+      "host": "mind-work.example.com",
+      "aud": "ACCESS-APP-AUD-TAG-FOR-THIS-HOST",
+      "tokenFile": "/etc/mcp-edge/work.token"
+    }
+  ]
+}
