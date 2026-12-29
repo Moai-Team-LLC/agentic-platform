@@ -205,7 +205,7 @@ cmd_doctor() {
   if [ -z "$notrun" ]; then ok "containers: all running"; else bad "not running: $(echo "$notrun" | tr '\n' ' ')"; fail=1; fi
   local rc; rc="$(curl -fsS --max-time 25 -X POST "http://127.0.0.1:${GATEWAY_PORT:-8787}/v1/chat/completions" \
     -H "Authorization: Bearer ${MIND_GATEWAY_KEY:-}" -H "Content-Type: application/json" \
-    -d '{"model":"openrouter/openai/gpt-4o-mini","messages":[{"role":"user","content":"reply OK"}],"max_tokens":3}' 2>/dev/null || true)"
+    -d '{"model":"openrouter/openai/gpt-6-luna","messages":[{"role":"user","content":"reply OK"}],"max_tokens":3}' 2>/dev/null || true)"
   if grep -q '"choices"' <<< "$rc"; then ok "gateway → OpenRouter routing works (spent a few cents)"; else bad "gateway routing FAILED (stale key or upstream down) — agentic logs gateway"; fail=1; fi
   local tl; tl="$(curl -fsS --max-time 8 -X POST "http://127.0.0.1:${MIND_PORT:-4390}/mcp" \
     -H "Authorization: Bearer ${HEARTBEAT_TOKEN:-}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
@@ -373,7 +373,7 @@ http://127.0.0.1:${CONSOLE_PORT}
 ## Model plane (AgenticGateway — OpenAI-compatible)
 - Base URL: \`http://127.0.0.1:${GATEWAY_PORT}/v1\`
 - API key: \`${MIND_GATEWAY_KEY:-<mint: bun run src/cli.ts tenant create …>}\`
-- Model slugs: passthrough, e.g. \`openrouter/openai/gpt-4o-mini\`
+- Model slugs: passthrough, e.g. \`openrouter/openai/gpt-6-luna\`
 - Every call is budgeted + landed in the cost ledger (Console → Model plane)
 
 ## Traces (AgenticPerformance, OTLP)

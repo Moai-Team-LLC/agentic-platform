@@ -182,8 +182,13 @@ services:
       AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET}
       CHAT_BASE_URL: http://gateway:8787/v1
       CHAT_API_KEY: ${MIND_GATEWAY_KEY:-platform}
-      CHAT_MODEL_SIMPLE: openrouter/openai/gpt-4o-mini
-      CHAT_MODEL_COMPLEX: openrouter/openai/gpt-4o
+      # Answer models (kl_ask_global; COMPLEX also extracts for kl_compile_skill). OpenAI
+      # retires gpt-4o / gpt-4o-mini on 14.01.2027. Probed through this gateway on
+      # 29.12.2026 with the brain's request shape (temperature 0 + strict json_schema):
+      # luna 0.7 s, sol 1.4 s, both strict JSON with citation markers. Stay on the OpenAI
+      # family: the judge below is Google, and the generator must not share its family.
+      CHAT_MODEL_SIMPLE: openrouter/openai/gpt-6-luna
+      CHAT_MODEL_COMPLEX: openrouter/openai/gpt-6.2-sol
       # §1a decorrelation: verify judges run on a DIFFERENT family (Google) than the
       # OpenAI generators, through the same gateway. gemini-2.5-flash was retired by
       # OpenRouter (404 "no provider serves this model", 08.12.2026); 3.8-flash is its
@@ -228,8 +233,9 @@ services:
       AUTH_SECRET: ${AUTH_SECRET}
       CHAT_BASE_URL: http://gateway:8787/v1
       CHAT_API_KEY: ${MIND_GATEWAY_KEY:-platform}
-      CHAT_MODEL_SIMPLE: openrouter/openai/gpt-4o-mini
-      CHAT_MODEL_COMPLEX: openrouter/openai/gpt-4o
+      # Same answer models as mind-server (see there).
+      CHAT_MODEL_SIMPLE: openrouter/openai/gpt-6-luna
+      CHAT_MODEL_COMPLEX: openrouter/openai/gpt-6.2-sol
       # §1a decorrelation: verify judges run on Google, not the OpenAI generators.
       CHAT_JUDGE_MODEL: openrouter/google/gemini-3.8-flash
       EMBED_PROVIDER: openai
