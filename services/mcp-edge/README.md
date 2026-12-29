@@ -29,7 +29,15 @@ ChatGPT ──OAuth──> Cloudflare Access ──tunnel──> mcp-edge (127.0
   tools without it are treated by ChatGPT as write actions that need
   confirmation.
 - **Audit.** One JSON line per request on stdout (route, email, JSON-RPC
-  method, tool, decision, status, duration). No arguments, no content.
+  method, tool, decision, status, duration, queue wait). No arguments, no
+  content.
+- **Load cap.** At most `maxConcurrentCalls` (default 2) `tools/call` run in
+  the brain at once, counted across all routes (they share one brain). Up to `maxQueuedCalls` (default 4) more wait, for at
+  most `queueWaitMs` (default 30000); past that the caller gets a tool error
+  saying the brain is busy, which the model reads and can retry. Handshakes and
+  `tools/list` never wait. A call the client abandons keeps its slot until the
+  brain finishes it, because the brain finishes it anyway: releasing early would
+  let the next burst stack on top. `ratePerMinute` stays as a runaway-loop stop.
 
 ## Brain tokens
 
