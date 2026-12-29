@@ -134,3 +134,19 @@ jobs:
 
       - name: Validate docker-compose.yml
         run: docker compose -f deploy/docker-compose.yml --env-file .env config --quiet
+
+      - name: Validate services/mcp-edge/docker-compose.yml
+        run: docker compose -f services/mcp-edge/docker-compose.yml config --quiet
+
+  mcp-edge:
+    name: mcp-edge (node --test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Edge policy, Access JWT and proxy tests
+        run: node --test services/mcp-edge/edge.test.mjs

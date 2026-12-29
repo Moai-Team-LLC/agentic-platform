@@ -1,0 +1,60 @@
+# mcp-edge: ChatGPT -> Cloudflare Access -> Cloudflare Tunnel -> edge -> brain.
+#
+# A separate compose project on purpose: bringing it up or down never touches
+# the platform stack in deploy/docker-compose.yml. Both containers use the host
+# network because the brain listens on 127.0.0.1 only; nothing here opens an
+# inbound port (the tunnel dials out to Cloudflare).
+#
+# Host files (never in git), see README.md:
+#   /etc/mcp-edge/routes.json            config, readable by uid 1000
+#   /etc/mcp-edge/personal.token         brain token, uid 1000, mode 0400
+#   /etc/mcp-edge/work.token             brain token, uid 1000, mode 0400
+#   /etc/mcp-edge/tunnel/tunnel.token    tunnel token, uid 65532, mode 0400
+#
+#   docker compose -f services/mcp-edge/docker-compose.yml up -d
+name: mcp-edge
+
+services:
+  edge:
+    # node 22.24.0, pinned by digest (pulled 2026-12-29)
+    image: node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+    command: ["node", "/app/edge.mjs"]
+    network_mode: host
+    user: "1000:1000"
+    read_only: true
+    environment:
+      EDGE_CONFIG: /etc/mcp-edge/routes.json
+    volumes:
+      - ./policy.mjs:/app/policy.mjs:ro
+      - ./access-jwt.mjs:/app/access-jwt.mjs:ro
+      - ./edge.mjs:/app/edge.mjs:ro
+      - /etc/mcp-edge/routes.json:/etc/mcp-edge/routes.json:ro
+      - /etc/mcp-edge/personal.token:/etc/mcp-edge/personal.token:ro
+      - /etc/mcp-edge/work.token:/etc/mcp-edge/work.token:ro
+    mem_limit: 96m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4395/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  tunnel:
+    # cloudflared 2026.12.2, runs as uid 65532, pinned by digest (pulled 2026-12-29)
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/etc/cloudflared/tunnel.token"]
+    network_mode: host
+    read_only: true
+    volumes:
+      - /etc/mcp-edge/tunnel:/etc/cloudflared:ro
+    mem_limit: 96m
+    restart: unless-stopped
+    depends_on:
+      edge:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
