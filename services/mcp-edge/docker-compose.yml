@@ -16,7 +16,8 @@ name: mcp-edge
 
 services:
   edge:
-    image: ${MCP_EDGE_NODE_IMAGE:-node:22-alpine}
+    # node 22.24.0, pinned by digest (pulled 2026-12-29)
+    image: node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
     command: ["node", "/app/edge.mjs"]
     network_mode: host
     user: "1000:1000"
@@ -42,7 +43,8 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   tunnel:
-    image: ${MCP_EDGE_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    # cloudflared 2026.12.2, runs as uid 65532, pinned by digest (pulled 2026-12-29)
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/etc/cloudflared/tunnel.token"]
     network_mode: host
     read_only: true
